@@ -1,0 +1,49 @@
+
+name: CERTIVA SIGNER IPA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "ContentView.swift"
+      - "CERTIVA_SIGNERApp.swift"
+      - "project.yml"
+      - ".github/workflows/ios-build.yml"
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+      - name: Descargar proyecto
+        uses: actions/checkout@v4
+
+      - name: Instalar XcodeGen
+        run: brew install xcodegen
+
+      - name: Crear proyecto Xcode
+        run: xcodegen generate
+
+      - name: Compilar aplicación
+        run: |
+          xcodebuild \
+            -project CERTIVA_SIGNER.xcodeproj \
+            -scheme CERTIVA_SIGNER \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Crear IPA sin firma
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/*.app Payload/
+          zip -r CERTIVA-SIGNER-unsigned.ipa Payload
+
+      - name: Guardar IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: CERTIVA-SIGNER-unsigned-IPA
+          path: CERTIVA-SIGNER-unsigned.ipa
+          if-no-files-found: error
