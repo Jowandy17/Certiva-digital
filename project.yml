@@ -1,0 +1,19 @@
+name: CERTIVA_SIGNER
+options:
+  bundleIdPrefix: com.certivadigital
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  CERTIVA_SIGNER:
+    type: application
+    platform: iOS
+    sources:
+      - CERTIVA_SIGNER
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.certivadigital.signer
+        PRODUCT_NAME: CERTIVA SIGNER
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_KEY_CFBundleDisplayName: CERTIVA SIGNER
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
