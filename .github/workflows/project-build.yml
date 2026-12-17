@@ -1,0 +1,216 @@
+# ipa-studio-builder: 3.0.8
+# ipa-studio-cache: 1
+# ipa-studio-transfer: 3
+# ipa-studio-runner-select: 1
+# ipa-studio-flutter: 1
+name: IPA Studio Project Builder
+run-name: 'studio:${{ inputs.build_id }}'
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: Build UUID
+        required: true
+        type: string
+      wait_for_source:
+        description: Wait for verified background source upload (up to 25 minutes)
+        type: boolean
+        default: false
+      source_sha:
+        description: release:<id>:<sha256> or legacy immutable commit SHA
+        required: true
+        type: string
+      configuration:
+        description: Xcode configuration
+        type: choice
+        options: [Release, Debug]
+        default: Release
+      build_mode:
+        description: Build cache policy
+        type: choice
+        options: [Auto, Ultra Fast, Clean Build, Debug]
+        default: Auto
+      project_id:
+        description: Stable local project UUID (optional for legacy clients)
+        type: string
+        default: ''
+      runner:
+        description: Standard macOS runner
+        type: choice
+        options: [macos-latest, macos-15-intel, macos-26-intel]
+        default: macos-latest
+      timeout_minutes:
+        description: macOS job timeout
+        type: choice
+        options: ['10', '20', '30', '45', '60']
+        default: '30'
+permissions: {}
+concurrency:
+  group: project-${{ inputs.build_id }}
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Validate request and fetch exact archive
+        env:
+          BUILD_ID: ${{ inputs.build_id }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          WAIT_FOR_SOURCE: ${{ inputs.wait_for_source }}
+          GH_READ_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/fetch_transfer.py
+          cp scripts/build_project.py input/build_project.py
+          cp scripts/smart_build.py input/smart_build.py
+          python3 scripts/build_project.py swift-requirements input/project.zip --work input/metadata --output input/toolchain-requirements.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source-${{ inputs.build_id }}
+          path: input/
+          retention-days: 1
+          if-no-files-found: error
+  compile:
+    needs: prepare
+    runs-on: ${{ inputs.runner == 'macos-15-intel' && 'macos-15-intel' || inputs.runner == 'macos-26-intel' && 'macos-26-intel' || 'macos-latest' }}
+    timeout-minutes: ${{ fromJSON(inputs.timeout_minutes) }}
+    permissions: {}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: source-${{ inputs.build_id }}
+          path: ${{ runner.temp }}/studio-input
+      - name: Inspect tool requirements without executing source
+        id: requirements
+        run: python3 "$RUNNER_TEMP/studio-input/build_project.py" requirements "$RUNNER_TEMP/studio-input/project.zip" --work "$RUNNER_TEMP/studio-requirements" --output "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        if: steps.requirements.outputs.node == 'true'
+        with:
+          node-version: '22'
+      - name: Select a compatible installed Swift and Xcode toolchain
+        run: python3 "$RUNNER_TEMP/studio-input/build_project.py" toolchain "$RUNNER_TEMP/studio-input/project.zip" --work "$RUNNER_TEMP/studio-toolchain" --output "$GITHUB_ENV"
+      - name: Compute isolated cache identity
+        id: cacheplan
+        env:
+          IPA_STUDIO_PROJECT_ID: ${{ inputs.project_id }}
+          IPA_STUDIO_BUILD_MODE: ${{ inputs.build_mode || 'Auto' }}
+          CONFIGURATION: ${{ inputs.configuration }}
+        run: |
+          export IPA_STUDIO_XCODE="$(xcodebuild -version)"
+          export IPA_STUDIO_SDK="$(xcrun --sdk iphoneos --show-sdk-version)-flutter3.44.0"
+          export IPA_STUDIO_ARCH="$(uname -m)"
+          python3 "$RUNNER_TEMP/studio-input/build_project.py" cache-plan "$RUNNER_TEMP/studio-input/project.zip" --work "$RUNNER_TEMP/studio-cache-plan" --configuration "$CONFIGURATION" --output "$GITHUB_OUTPUT"
+      - name: Restore compatible project cache
+        id: cache
+        if: steps.cacheplan.outputs.enabled == 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/studio-work/SourcePackages
+            ${{ runner.temp }}/studio-work/DerivedData
+            ${{ runner.temp }}/studio-work/file-stamps.json
+            ${{ runner.temp }}/studio-work/pub-cache
+            ${{ runner.temp }}/studio-work/home/Library/Caches/CocoaPods
+            ${{ runner.temp }}/studio-work/home/Library/Caches/org.swift.swiftpm
+            ${{ runner.temp }}/studio-flutter-sdk
+          key: ${{ steps.cacheplan.outputs.key }}-run-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ steps.cacheplan.outputs.key }}-run-
+            ${{ steps.cacheplan.outputs.prefix }}
+      - name: Install Flutter SDK (pinned stable)
+        if: steps.requirements.outputs.flutter == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x "$RUNNER_TEMP/studio-flutter-sdk/bin/flutter" || git clone --depth 1 --branch 3.44.0 https://github.com/flutter/flutter.git "$RUNNER_TEMP/studio-flutter-sdk"
+          command -v pod >/dev/null || brew install cocoapods
+          echo "IPA_STUDIO_FLUTTER_SDK=$RUNNER_TEMP/studio-flutter-sdk" >> "$GITHUB_ENV"
+      - name: Install CocoaPods only when required
+        if: steps.requirements.outputs.pods == 'true'
+        run: command -v pod >/dev/null || brew install cocoapods
+      - name: Install trusted XcodeGen tool
+        if: steps.requirements.outputs.flutter != 'true'
+        run: command -v xcodegen >/dev/null || brew install xcodegen
+      - name: Compile real unsigned device IPA
+        id: compile
+        env:
+          CONFIGURATION: ${{ inputs.configuration }}
+          IPA_STUDIO_BUILD_MODE: ${{ inputs.build_mode || 'Auto' }}
+          IPA_STUDIO_CACHE_HIT: ${{ steps.cache.outputs.cache-matched-key != '' }}
+          IPA_STUDIO_CACHE_EXACT: ${{ startsWith(steps.cache.outputs.cache-matched-key, steps.cacheplan.outputs.key) }}
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/studio-output" "$RUNNER_TEMP/studio-diagnostics"
+          xcodebuild -version > "$RUNNER_TEMP/studio-diagnostics/toolchain.txt"
+          python3 "$RUNNER_TEMP/studio-input/build_project.py" build "$RUNNER_TEMP/studio-input/project.zip" --work "$RUNNER_TEMP/studio-work" --output "$RUNNER_TEMP/studio-output" --configuration "$CONFIGURATION" 2>&1 | tee "$RUNNER_TEMP/studio-diagnostics/compile.log"
+          if [ -f "$RUNNER_TEMP/studio-work/cache-retry.json" ]; then echo clean_retry=true >> "$GITHUB_OUTPUT"; fi
+      - name: Save project cache after successful compilation
+        if: success() && steps.cacheplan.outputs.enabled == 'true' && (!startsWith(steps.cache.outputs.cache-matched-key, steps.cacheplan.outputs.key) || steps.compile.outputs.clean_retry == 'true')
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/studio-work/SourcePackages
+            ${{ runner.temp }}/studio-work/DerivedData
+            ${{ runner.temp }}/studio-work/file-stamps.json
+            ${{ runner.temp }}/studio-work/pub-cache
+            ${{ runner.temp }}/studio-work/home/Library/Caches/CocoaPods
+            ${{ runner.temp }}/studio-work/home/Library/Caches/org.swift.swiftpm
+            ${{ runner.temp }}/studio-flutter-sdk
+          key: ${{ steps.cacheplan.outputs.key }}-run-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Record actual cache metrics
+        if: always()
+        env:
+          CACHE_MATCH: ${{ steps.cache.outputs.cache-matched-key }}
+          CACHE_EXACT: ${{ startsWith(steps.cache.outputs.cache-matched-key, steps.cacheplan.outputs.key) }}
+        run: |
+          python3 - <<'PYMETRICS'
+          import os,pathlib,json
+          root=pathlib.Path(os.environ['RUNNER_TEMP']);work=root/'studio-work'
+          paths=[work/'DerivedData',work/'SourcePackages',work/'pub-cache',work/'home/Library/Caches/CocoaPods',work/'home/Library/Caches/org.swift.swiftpm',root/'studio-flutter-sdk']
+          total=0
+          for folder in paths:
+              if folder.exists():
+                  for path in folder.rglob('*'):
+                      try:
+                          if path.is_file() and not path.is_symlink():total+=path.stat().st_size
+                      except OSError:pass
+          output=root/'studio-diagnostics';output.mkdir(exist_ok=True)
+          (output/'cache.json').write_text(json.dumps({'matched':bool(os.environ.get('CACHE_MATCH')),'exact':os.environ.get('CACHE_EXACT')=='true','bytesOnDisk':total,'timeSavedSeconds':None}))
+          PYMETRICS
+      - name: Upload compiled IPA and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: IPA-${{ inputs.build_id }}
+          path: ${{ runner.temp }}/studio-output/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Retain measured tool timings
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/studio-work/tool-timings.json" ]; then
+            mkdir -p "$RUNNER_TEMP/studio-diagnostics"
+            cp "$RUNNER_TEMP/studio-work/tool-timings.json" "$RUNNER_TEMP/studio-diagnostics/"
+          fi
+      - name: Upload diagnostics even on build failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Diagnostics-${{ inputs.build_id }}
+          path: ${{ runner.temp }}/studio-diagnostics/
+          if-no-files-found: warn
+          retention-days: 7
